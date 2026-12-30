@@ -1190,3 +1190,28 @@ body.table .prow > svg.flag { width: 44px; height: 44px; padding: 12px 7px; }
 .chip.quiet-chip { white-space: nowrap; }
 /* A sheet slides up when it opens, not every time its contents are redrawn */
 .sheet.opening .panel { animation: up .34s var(--ease); }
+/* Fixed layout safety valve: if the cards above the list ever need more than the screen, the
+   page area scrolls instead of cutting the bid keys off */
+body.fit main { overflow-y: auto; overscroll-behavior: contain; }
+/* 320px phones (iPhone SE 1st gen, Display Zoom): rows tighten so the running total is never cut */
+@media (max-width: 340px) {
+  .prow { gap: 8px; padding-inline: 10px; grid-template-columns: 30px minmax(4em, 1fr) auto auto; }
+  .prow .total { min-width: 40px; }
+  .chip.quiet-chip { white-space: normal; text-align: right; }
+}
+/* ---- Narrow and odd screens (Android sweep, 30 Dec) ---- */
+/* Nothing makes the page wider than the screen */
+.parade { flex-wrap: wrap; }
+.seat-list .btn { min-width: 0; flex-wrap: wrap; row-gap: 4px; }
+.seg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.seg button { min-width: 0; }
+.seg button b { white-space: normal; }
+/* The toast uses the width it needs (up to the screen), not half of it */
+.toast { width: max-content; max-width: calc(100vw - 32px); }
+/* A sheet's title and Close button stay in view while its content scrolls */
+.sheet .head { position: sticky; top: 0; z-index: 2; background: var(--bg); padding-block: 4px; }
+/* A phone turned sideways: the header and the action dock scroll with the page instead of
+   taking most of a short screen */
+@media (max-height: 480px) and (orientation: landscape) {
+  #top, .dock { position: static; }
+}

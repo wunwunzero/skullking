@@ -25,7 +25,7 @@ const randomCode = n => Array.from(crypto.getRandomValues(new Uint32Array(n)), x
 const QR_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
 
 // Shown at the foot of the home screen; bump with CACHE in sw.js so phones get the Refresh bar.
-const VERSION = 46;
+const VERSION = 47;
 const $app = document.getElementById('app');
 const $top = document.getElementById('top');
 const $sheet = document.getElementById('sheet');
@@ -484,7 +484,7 @@ function render() {
   for (const [sel, v] of Object.entries(scrolls)) { const e = v && document.querySelector(`#app ${sel}`); if (e) { e.scrollTop = v[0]; e.scrollLeft = v[1]; S.keptStrip = sel === '.standings-strip' || S.keptStrip; } }
   if (S.toTop) {
     S.toTop = false; S.keptStrip = false;
-    window.scrollTo(0, 0);
+    window.scrollTo(0, 0); $app.scrollTo?.(0, 0);
     document.querySelector('.fit-scroll')?.scrollTo(0, 0);
   }
   // The open sheet follows the game too (a box being typed in holds the whole redraw, above).
@@ -1006,7 +1006,10 @@ function lastRoundBanner(g, { full = false } = {}) {
   // A nailed bid gets the full brass card on a phone tall enough to keep the bid keys in view.
   // It stays put while a bid is locking in (nothing moves under the finger), then goes.
   const mine = meIn(g, r), nailed = mine && g.bids?.[r]?.[mine] != null && g.bids[r][mine] === g.results?.[r]?.[mine]?.tricks;
-  return nailed && innerHeight >= 700 ? roundCard(g, r) : roundSlim(g, r);
+  // Only where there is room for it AND the bid keys AND the crew list: a tall phone, a small
+  // table, Classic (Rascal adds the wager row), and not while entering for someone.
+  const roomy = innerHeight >= 820 && playersIn(g, g.round).length <= 5 && g.scoring !== 'rascal' && !S.actingFor;
+  return nailed && roomy ? roundCard(g, r) : roundSlim(g, r);
 }
 function roundSlim(g, r) {
   const tot = totals(g), mine = meIn(g, r);
