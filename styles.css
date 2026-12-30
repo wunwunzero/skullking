@@ -394,7 +394,7 @@ table.scores { border-collapse: collapse; width: 100%; font-variant-numeric: tab
 .sheet .panel {
   background: var(--bg); border: var(--hair) solid var(--line); border-bottom: 0; border-radius: 20px 20px 0 0; width: 100%; max-width: 560px;
   max-height: 88vh; max-height: 88dvh; overflow-y: auto; overscroll-behavior: contain; padding: 8px var(--pad) calc(22px + env(safe-area-inset-bottom));
-  animation: up .34s var(--ease); box-shadow: var(--shadow);
+  box-shadow: var(--shadow);
 }
 .sheet .panel::before { content: ''; display: block; width: 36px; height: 4px; border-radius: 4px; background: var(--line-strong); margin: 0 auto 10px; }
 @keyframes up { from { transform: translateY(48px); opacity: .6; } to { transform: none; opacity: 1; } }
@@ -1181,8 +1181,6 @@ body.table .prow > svg.flag { width: 44px; height: 44px; padding: 12px 7px; }
 /* Standings strip: tied players share one pill; the leader's pill stays pinned at the left */
 .standings-strip .stack { display: inline-flex; }
 .standings-strip .stack > .flag + .flag { margin-left: -8px; box-shadow: 0 0 0 2px var(--surface); }
-.standings-strip > span.lead { position: sticky; left: 0; z-index: 1; box-shadow: inset 0 0 0 var(--hair) var(--line-strong), 6px 0 8px -4px var(--bg); }
-.standings-strip > span.lead.me { box-shadow: inset 0 0 0 1.5px var(--magenta), 6px 0 8px -4px var(--bg); }
 /* Big tables during play: the bids sit in one slim row (tile + number), names in the label */
 .bids-strip.compact { grid-template-columns: repeat(var(--bcols), minmax(0, 1fr)); gap: 4px; }
 .bids-strip.compact .bid-cell { padding: 4px 1px 3px; gap: 1px; }
@@ -1190,3 +1188,5 @@ body.table .prow > svg.flag { width: 44px; height: 44px; padding: 12px 7px; }
 .bids-strip.compact .bid-cell .ava { width: 18px; height: 18px; }
 .bids-strip.compact .bid-cell b { font-size: 1.15rem; }
 .chip.quiet-chip { white-space: nowrap; }
+/* A sheet slides up when it opens, not every time its contents are redrawn */
+.sheet.opening .panel { animation: up .34s var(--ease); }

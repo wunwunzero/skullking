@@ -56,7 +56,9 @@ async function firebaseStore() {
     },
     // Like setIfMissing, but says whether this phone's write is the one that landed.
     async createIfMissing(code, path, value) {
-      try { return (await db.runTransaction(gref(code, path), cur => (cur === null ? value : undefined))).committed; }
+      // Not applied locally first: the answer (and what this phone sees) is the server's, so a
+      // phone that loses the race never acts on a value that was never really written.
+      try { return (await db.runTransaction(gref(code, path), cur => (cur === null ? value : undefined), { applyLocally: false })).committed; }
       catch { return false; }
     },
     // Mark this device as holding a seat; Firebase clears it if the phone drops off.

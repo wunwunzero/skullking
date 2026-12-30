@@ -25,7 +25,7 @@ const randomCode = n => Array.from(crypto.getRandomValues(new Uint32Array(n)), x
 const QR_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
 
 // Shown at the foot of the home screen; bump with CACHE in sw.js so phones get the Refresh bar.
-const VERSION = 45;
+const VERSION = 46;
 const $app = document.getElementById('app');
 const $top = document.getElementById('top');
 const $sheet = document.getElementById('sheet');
@@ -80,7 +80,7 @@ function loadSeat(code) {
   catch { return null; }
 }
 function saveSeat(code, seat) {
-  try { sessionStorage.setItem(seatKey(code), seat); localStorage.setItem(seatKey(code), seat); } catch {}
+  try { sessionStorage.setItem(seatKey(code), seat); localStorage.setItem(seatKey(code), seat); localStorage.setItem('sk.lastGame', JSON.stringify({ code, at: Date.now() })); } catch {}
 }
 
 // One id per phone (per tab with ?fresh, for testing) so seats can show "on another phone".
@@ -113,9 +113,13 @@ function syncPresence(g) {
 // ---------- undo history ----------
 const historyKeys = g => Object.keys(g.history || {}).sort();
 function lastUndo(g) {
-  const keys = historyKeys(g);
-  if (keys.length) return { key: keys[keys.length - 1], ...g.history[keys[keys.length - 1]] };
-  return g.undo ? { legacy: true, ...g.undo } : null;
+  const keys = historyKeys(g), stale = [];
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const h = g.history[keys[i]];
+    if (h.phase === g.phase && h.round === g.round) { stale.push(keys[i]); continue; }   // a duplicate step: nothing to go back to
+    return { key: keys[i], stale, ...h };
+  }
+  return !keys.length && g.undo ? { legacy: true, ...g.undo } : null;
 }
 // Record where we were before a phase change; keep the last 40 steps.
 function withHistory(g, patch, label) {
@@ -206,9 +210,13 @@ function route() {
   if (!S.code && !S.crewCode && raw && !/^crew=/.test(raw)) toast(t('No game “{code}”. Game codes are 4 letters.', { code: raw.toUpperCase().slice(0, 8) }));
   if (S.claimed && oldCode) S.store.release(oldCode, S.claimed).catch(() => {});
   S.changing = false;
+  S.ask?.res(false); S.ask = null; S.submitting = false; S.rematching = false;
   S.game = undefined; S.actingFor = null; S.drafts = {}; S.lastPhaseKey = null; S.sheet = null; S.claimed = null; S.nudgeSeen = null; S.prevX = {};
   renderSheet();
+  clearTimeout(S.slowTimer); S.slowLoad = false;
   if (S.code) {
+    // Still nothing after 12 s (no signal, or sign-in refused): say so instead of waiting for ever.
+    S.slowTimer = setTimeout(() => { if (S.game === undefined) { S.slowLoad = true; requestRender(); } }, 12000);
     S.seat = loadSeat(S.code);
     S.unsub = S.store.subscribe(S.code, g => onGame(g));
     keepAwake();
@@ -264,7 +272,19 @@ function onGame(g) {
     // Entering for someone from their row is for this step only: back to your own seat after.
     if (S.lastPhaseKey && S.lastPhaseKey !== key && S.actingOnce) { S.actingFor = null; S.actingOnce = false; }
     S.lastPhaseKey = key;
-    if (S.seat && S.seat !== 'watch' && !sortedPlayers(g).some(p => p.id === S.seat)) S.seat = null;
+    const mineNow = S.seat && S.seat !== 'watch' ? g.players?.[S.seat] : null;
+    if (mineNow && gone(g, mineNow) && !(prev?.players?.[S.seat] && gone(prev, prev.players[S.seat])) && g.phase !== 'done') {
+      // Their phone goes back to "Who are you?", where their name brings their seat and score back.
+      const held = S.claimed;
+      S.seat = null; S.claimed = null; S.actingFor = null; S.sheet = null;
+      if (held) S.store.release(S.code, held).catch(() => {});
+      try { sessionStorage.removeItem(seatKey(S.code)); localStorage.removeItem(seatKey(S.code)); } catch {}
+      toast(t('You were taken out of the game. Type your name to come back.'));
+    }
+    if (S.seat && S.seat !== 'watch' && !sortedPlayers(g).some(p => p.id === S.seat)) {
+      S.seat = null; S.claimed = null;
+      try { sessionStorage.removeItem(seatKey(S.code)); localStorage.removeItem(seatKey(S.code)); } catch {}
+    }
     // Rematch started on another phone: follow it, keeping this phone's seat.
     if (g.next && g.phase === 'done') {
       // The new game seats everyone still at the table as p0, p1… in seating order.
@@ -285,7 +305,9 @@ function onGame(g) {
     const same = (a, b) => JSON.stringify(cleanResult(a)) === JSON.stringify(cleanResult(b));
     for (const key of Object.keys(S.drafts)) {
       const [r, pid] = key.split(':'), saved = g.results?.[r]?.[pid];
-      if (saved && !same(saved, prev?.results?.[r]?.[pid]) && !same(saved, S.drafts[key])) delete S.drafts[key];
+      const d = S.drafts[key], asSaved = { tricks: d.tricks || 0 };
+      bonusKeys(g, asSaved.tricks).forEach(b => { if (d[b]) asSaved[b] = d[b]; });
+      if (saved && !same(saved, prev?.results?.[r]?.[pid]) && !same(saved, asSaved)) delete S.drafts[key];
     }
   }
   requestRender();
@@ -305,8 +327,16 @@ function checkNudge(g) {
 }
 
 // Any phone flips bidding → playing once every bid is in (idempotent).
+// Moving the whole table on (start, results, score, undo) from a phone that is offline would act
+// on a stale picture and land later, out of order: it waits until the phone is back.
+function offlineBlock() {
+  if (S.online !== false) return false;
+  toast(t('This phone is offline. Try again when it reconnects.'));
+  return true;
+}
 function maybeReveal(g) {
-  if (g.phase !== 'bidding') return;
+  // An offline phone sees a stale table: it must not queue a reveal that lands rounds later.
+  if (g.phase !== 'bidding' || S.online === false) return;
   const bids = g.bids?.[g.round] || {}, ps = playersIn(g, g.round);
   if (ps.length && ps.every(p => bids[p.id] != null)) update({ phase: 'playing' });
 }
@@ -316,7 +346,7 @@ function maybeReveal(g) {
 // Only on a fresh tap (the count went up), so "Back to playing" isn't undone by itself.
 function maybeResults(prev, g) {
   const r = g.round;
-  if (g.phase !== 'playing' || prev?.phase !== 'playing' || prev.round !== r) return;
+  if (g.phase !== 'playing' || prev?.phase !== 'playing' || prev.round !== r || S.online === false) return;
   if (tricksTapped(g, r) < r || tricksTapped(prev, r) >= r) return;
   const ps = playersIn(g, r), dealer = dealerFor(g, r);
   const driver = g.presence?.[dealer] ? dealer : ps.find(p => g.presence?.[p.id])?.id;
@@ -337,7 +367,7 @@ function focusKey() {
   const a = document.activeElement;
   if (!a || a === document.body || !a.dataset) return null;
   const d = a.dataset;
-  return d.act ? `[data-act="${d.act}"]${d.k ? `[data-k="${d.k}"]` : ''}${d.n ? `[data-n="${d.n}"]` : ''}${d.id ? `[data-id="${d.id}"]` : ''}${d.d ? `[data-d="${d.d}"]` : ''}${d.v ? `[data-v="${d.v}"]` : ''}${d.c ? `[data-c="${d.c}"]` : ''}` : null;
+  return d.act ? `[data-act="${d.act}"]${d.k ? `[data-k="${d.k}"]` : ''}${d.n ? `[data-n="${d.n}"]` : ''}${d.id ? `[data-id="${d.id}"]` : ''}${d.r ? `[data-r="${d.r}"]` : ''}${d.d ? `[data-d="${d.d}"]` : ''}${d.v ? `[data-v="${d.v}"]` : ''}${d.c ? `[data-c="${d.c}"]` : ''}` : null;
 }
 
 // Redraws that don't come from this phone's own tap (a sync from another phone, a crew update,
@@ -348,8 +378,11 @@ const TEXTY = 'input:not([type]), input[type="text"], input[type="search"], text
 function busy() {
   if (S.pressing) return true;
   const a = document.activeElement;
-  return !!a && ($app.contains(a) || $sheet.contains(a)) && a.matches(TEXTY);
+  // A box counts as "being typed in" for 8 s after its last keystroke or focus: one left focused
+  // (keyboard dismissed, a select after choosing) must not freeze this phone's screen.
+  return !!a && ($app.contains(a) || $sheet.contains(a)) && a.matches(TEXTY) && Date.now() - (S.typedAt || 0) < 8000;
 }
+for (const ev of ['input', 'keydown', 'focusin']) document.addEventListener(ev, e => { if (e.target.matches?.(TEXTY)) S.typedAt = Date.now(); }, true);
 function requestRender() {
   if (busy()) { S.renderHeld = true; return; }
   S.external = true;
@@ -370,18 +403,25 @@ document.addEventListener('focusout', e => {
 document.addEventListener('pointerdown', e => {
   if (!e.target.closest?.('[data-act], button, a, summary, label')) return;
   S.pressing = true;
-  clearTimeout(S.pressTimer); S.pressTimer = setTimeout(() => { S.pressing = false; flushRender(); }, 4000);
+  const id = S.pressId = (S.pressId || 0) + 1;
+  clearTimeout(S.pressTimer); S.pressTimer = setTimeout(() => { if (id === S.pressId) { S.pressing = false; flushRender(); } }, 4000);
 }, true);
-const release = () => { if (!S.pressing) return; setTimeout(() => { S.pressing = false; clearTimeout(S.pressTimer); flushRender(); }, 60); };
+const release = () => {
+  if (!S.pressing) return;
+  const id = S.pressId;
+  setTimeout(() => { if (id !== S.pressId) return; S.pressing = false; clearTimeout(S.pressTimer); flushRender(); }, 60);
+};
 document.addEventListener('pointerup', release, true);
 document.addEventListener('pointercancel', release, true);
 // Android's back button closes the keyboard but leaves the box focused: treat a keyboard closing
 // (the visual viewport growing back) as the end of typing.
 if (window.visualViewport) {
-  let vh = visualViewport.height;
+  let vh = visualViewport.height, vw = visualViewport.width;
   visualViewport.addEventListener('resize', () => {
-    const grew = visualViewport.height - vh > 150; vh = visualViewport.height;
-    if (grew && S.renderHeld) { document.activeElement?.blur?.(); setTimeout(flushRender, 0); }
+    const turned = Math.abs(visualViewport.width - vw) > 1; vw = visualViewport.width;
+    const grew = !turned && visualViewport.height - vh > 150; vh = visualViewport.height;
+    // (Not on a rotation: there the width changes too.)
+    if (grew && document.activeElement?.matches?.(TEXTY)) { document.activeElement.blur(); setTimeout(flushRender, 0); }
   });
 }
 // Return in a setup name box moves to the next box instead of creating the game early.
@@ -415,7 +455,10 @@ function render() {
   if (!S.code && S.setup) { $app.innerHTML = setupView(); }
   else if (!S.code && S.crewCode) { $app.innerHTML = S.crew === undefined ? `<p class="loading">${t('Finding the ship…')}</p>` : S.crew ? crewHomeView(S.crew) : noCrewView(); }
   else if (!S.code) { $app.innerHTML = homeView(); }
-  else if (S.game === undefined) { $app.innerHTML = `<p class="loading">${t('Finding the ship…')}</p>`; }
+  else if (S.game === undefined) {
+    $app.innerHTML = S.slowLoad ? `<div class="card"><h2>${t("Can't reach the game")}</h2><p class="muted">${t('Check your internet connection and reload.')}</p><button class="btn primary" data-act="reload-app">${t('Reload')}</button><button class="btn ghost" data-act="home">${t('Back')}</button></div>`
+      : `<p class="loading">${t('Finding the ship…')}</p>`;
+  }
   else if (S.game === null) {
     $app.innerHTML = `<div class="card"><h2>${t('No game “{code}”', { code: esc(S.code) })}</h2><p class="muted">${t('Check the code with whoever started the game.')}</p>
       <form class="join" data-form="join" style="margin:14px 0"><input type="text" name="code" maxlength="5" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="CODE" aria-label="${t('Game or crew code')}" required>
@@ -423,7 +466,7 @@ function render() {
       <button class="btn ghost" data-act="home">${t('Back')}</button></div>`;
   }
   else if (!S.seat) { $app.innerHTML = seatView(); }
-  else if (S.seat !== 'watch' && S.game.players?.[S.seat] && S.game.phase !== 'done' && (S.picking || (!avatarOf(S.seat) && !S.skipPick?.[S.code]))) { $app.innerHTML = crewView(); }
+  else if (S.seat !== 'watch' && S.game.players?.[S.seat] && S.game.phase !== 'done' && (S.picking || (!avatarOf(S.seat) && !skippedPick()))) { $app.innerHTML = crewView(); }
   else {
     const g = S.game;
     $app.innerHTML = (S.actingFor ? actingBanner() : '') + ({
@@ -458,7 +501,21 @@ function render() {
 }
 
 // Glide Standings Line markers from their previous sounding, and count up the "nailed it" score.
+// The table screen is never scrolled (nobody touches a TV): if a big table, the round card or the
+// final screen would run off the bottom, the whole view is scaled down until it fits.
+function fitTable() {
+  $app.style.zoom = '';
+  if (!document.body.classList.contains('table')) return;
+  let z = 1;
+  for (let i = 0; i < 3; i++) {
+    const over = document.documentElement.scrollHeight / innerHeight;
+    if (over <= 1.005) break;
+    z = Math.max(.55, z / over * .99);
+    $app.style.zoom = z.toFixed(3);
+  }
+}
 function afterRender() {
+  fitTable();
   // Standings Line: assign lanes from the tags' real widths (no overlaps, whatever the names),
   // then glide every marker from its previous position and lane to the new one.
   document.querySelectorAll('.standings').forEach(st => {
@@ -493,8 +550,6 @@ function afterRender() {
   const strip = document.querySelector('.standings-strip');
   if (strip) {
     const mine = strip.querySelector('.me'), fade = () => strip.classList.toggle('more', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2);
-    const lead = strip.querySelector('.lead');
-    if (!S.keptStrip && mine && mine !== lead && mine.offsetLeft + mine.offsetWidth > strip.clientWidth) strip.scrollLeft = mine.offsetLeft - (lead ? lead.offsetWidth + 12 : 24);
     fade(); strip.onscroll = fade;
   }
   const c = document.querySelector('[data-count]');
@@ -544,6 +599,10 @@ function renderTop() {
 }
 
 // ---------- home & setup ----------
+// The game this phone was last seated in (within half a day), so leaving isn't a dead end.
+function lastGame() {
+  try { const x = JSON.parse(localStorage.getItem('sk.lastGame') || 'null'); return x && Date.now() - x.at < 12 * 3600e3 ? x.code : null; } catch { return null; }
+}
 function homeView() {
   const returning = myCrews().length > 0;
   const steps = `<ol class="steps">
@@ -558,6 +617,7 @@ function homeView() {
     <button class="card crew-link" data-act="open-crew" data-c="${c.code}">${icon('users')}<div><small>${t('History, leaderboard and stats')}</small><b>${esc(c.name)}</b></div>${icon('lead')}</button>`).join('')}
     `
   : `<button class="btn primary" data-act="new">${icon('plus')} ${t('New game')}</button>`}
+  ${(() => { const lg = lastGame(); return lg ? `<button class="btn" data-act="open-game" data-code="${lg}">${icon('lead')} ${t('Back to game {code}', { code: lg })}</button>` : ''; })()}
   <div class="card">
     <h2 class="t3">${t('Join a game or crew')}</h2>
     <form class="join" data-form="join"><input type="text" name="code" maxlength="5" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="CODE" aria-label="${t('Game or crew code')}" required>
@@ -613,7 +673,7 @@ function setupView() {
   const { names, members = [], crew } = S.setup;
   const crewData = crew && S.crew;
   const away = crewData ? Object.entries(crewData.members || {}).filter(([m]) => !members.includes(m)) : [];
-  const needYou = crewData && !names[0] && !members[0];
+  const needYou = crewData && !names[0] && !members[0] && Object.keys(crewData.members || {}).length > 0;
   const row = (n, i) => `
       <div class="name-row">
         ${members[i] && crewData?.members?.[members[i]] ? `<span class="member-name">${memberTile(crewData.members[members[i]])}<b>${esc(n)}</b></span>${i ? '' : `<button type="button" class="link inline not-me" data-act="setup-not-me">${t('Not you?')}</button>`}`
@@ -651,7 +711,7 @@ function setupView() {
 }
 
 async function createGame(names, dealer, opts = {}) {
-  let code = opts.code;
+  let code;
   for (let i = 0; i < 8 && !code; i++) {
     const c = randomCode(4);
     if (!(await S.store.exists(c))) code = c;
@@ -673,9 +733,10 @@ async function createGame(names, dealer, opts = {}) {
   const exp = Object.fromEntries(Object.entries(opts.exp || {}).filter(([, v]) => v));
   if (Object.keys(exp).length) game.expansions = exp;
   await S.store.create(code, game);
-  if (opts.crew) S.store.updateCrew(opts.crew, { current: code }).catch(() => {});
   rememberCreated(code, game.createdAt);
-  if (!opts.code) saveSeat(code, 'p0');   // the host sits in p0 (a rematch carries each phone's own seat)
+  if (opts.stay) return code;   // a rematch decides who follows which game before anyone moves
+  if (opts.crew) S.store.updateCrew(opts.crew, { current: code }).catch(() => {});
+  saveSeat(code, 'p0');   // the host sits in p0
   S.setup = null;
   location.hash = code;
 }
@@ -710,6 +771,7 @@ function seatView() {
       <input type="text" name="name" maxlength="24" autocapitalize="words" autocorrect="off" spellcheck="false" enterkeyhint="go" value="${esc(crewOpen.length || ps.some(p => p.name.toLowerCase() === myName().toLowerCase()) ? '' : myName())}" placeholder="${t('Your name')}" aria-label="${t('Your name')}" autocomplete="nickname" required>
       <button class="btn primary">${t('Join')}</button>
     </form>` : ''}
+  ${!canJoin && g.phase !== 'done' && from <= ROUNDS ? `<p class="note">${t('All 8 seats are used in this game.')}</p>` : ''}
   ${ps.length ? `<h3 class="t3 setup-h">${t(canJoin ? 'Already at the table' : 'Pick your name')}</h3><div class="seat-list">${seats}</div>` : ''}
   <div class="seat-list"><button class="btn ghost" data-act="seat" data-id="watch">${icon('screen')} ${t('Table screen (big scoreboard, no seat)')}</button></div>`;
 }
@@ -720,8 +782,23 @@ async function joinAs(nm, member = null) {
   const g = S.game;
   nm = (nm || '').trim().slice(0, 24);
   if (!nm) return;
-  const same = sortedPlayers(g).find(p => !gone(g, p) && (member ? p.member === member : p.name.toLowerCase() === nm.toLowerCase()));
-  if (same) return actions.seat({ dataset: { id: same.id } });
+  const match = p => (member ? p.member === member : p.name.toLowerCase() === nm.toLowerCase());
+  const same = sortedPlayers(g).find(p => !gone(g, p) && match(p));
+  if (same) {
+    // Someone with that name is at the table on another phone: most likely a second person with
+    // the same name, so ask for a different one (their own seat is still in the list below).
+    const held = g.presence?.[same.id] && g.presence[same.id] !== DEVICE;
+    if (held) return toast(t('{name} is already playing on another phone. Add a letter to tell you apart, or tap your name below if that is you.', { name: same.name }));
+    return actions.seat({ dataset: { id: same.id } });
+  }
+  // Someone who was removed and comes back gets their old seat and score, not a second row.
+  const back = Object.entries(g.players).map(([id, p]) => ({ id, ...p })).find(p => p.left != null && match(p));
+  if (back) {
+    await S.store.update(S.code, { [`players/${back.id}/left`]: null }).catch(() => {});
+    for (let k = 0; k < 40 && S.game?.players?.[back.id]?.left != null; k++) await new Promise(res => setTimeout(res, 100));
+    toast(t('Welcome back, {name}', { name: back.name }));
+    return actions.seat({ dataset: { id: back.id } });
+  }
   const from = joinRound(g);
   if (from > ROUNDS) return toast(t('It’s the last round, so nobody new can join this game.'));
   if (g.crew && S.crew && !member) {
@@ -736,6 +813,7 @@ async function joinAs(nm, member = null) {
   for (const id of PIDS) {
     if (S.game.players[id]) continue;
     if (await S.store.createIfMissing(S.code, `players/${id}`, player)) {
+      for (let k = 0; k < 40 && !S.game?.players?.[id]; k++) await new Promise(res => setTimeout(res, 100));
       const now = S.game, clash = Object.entries(now.players || {}).some(([pid, p]) => pid !== id && p.order === order);
       if (clash) {
         const used2 = new Set(Object.entries(now.players).filter(([pid]) => pid !== id).map(([, p]) => p.order));
@@ -749,6 +827,8 @@ async function joinAs(nm, member = null) {
   }
   toast(t('All 8 seats are used in this game.'));
 }
+
+const skippedPick = () => { if (S.skipPick?.[S.code]) return true; try { return !!(sessionStorage.getItem(`sk.skip.${S.code}`) || localStorage.getItem(`sk.skip.${S.code}`)); } catch { return false; } };
 
 // ---------- crew picker ----------
 function crewView() {
@@ -833,19 +913,19 @@ function shareButtons(url = '') {
 
 let qrLoading;
 function drawQR() {
-  const el = document.getElementById('qr');
-  if (!el) return;
-  const paint = () => {
+  const els = [...document.querySelectorAll('.qr')];
+  if (!els.length) return;
+  const paint = () => els.forEach(el => {
     try {
       const url = el.dataset.url || shareURL();
       if (el.dataset.drawn === url) return;
       const q = window.qrcode(0, 'M'); q.addData(url); q.make(); el.innerHTML = q.createImgTag(7, 0); el.dataset.drawn = url;
     }
     catch { el.hidden = true; }
-  };
+  });
   if (window.qrcode) return paint();
   qrLoading ||= new Promise((res, rej) => { const s = document.createElement('script'); s.src = QR_LIB; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
-  qrLoading.then(() => { if (document.getElementById('qr')) { drawQR(); } }).catch(() => { el.hidden = true; });
+  qrLoading.then(() => { if (document.querySelector('.qr')) drawQR(); }).catch(() => { els.forEach(el => { el.hidden = true; }); });
 }
 
 // ---------- the Standings Line ----------
@@ -910,7 +990,7 @@ function standingsStrip(g) {
   const groups = [];
   for (const x of rank) { const last = groups[groups.length - 1]; if (last && last.total === x.total) last.ids.push(x.id); else groups.push({ total: x.total, ids: [x.id] }); }
   return `<div class="standings-strip" role="img" aria-label="${t('Standings')}: ${esc(rank.map(x => `${x.name}${x.id === me() ? ` (${t('you')})` : ''} ${plain(x.total)}`).join(', '))}">
-    ${groups.map((gr, i) => `<span class="${gr.ids.includes(me()) ? 'me' : ''} ${i === 0 ? 'lead' : ''}">${scored && gr.total === top && top > 0 ? icon('crown', 'crown') : ''}<span class="stack">${gr.ids.map(id => flag(id)).join('')}</span><b>${plain(gr.total)}</b></span>`).join('')}</div>`;
+    ${[groups[0], ...groups.slice(1).filter(gr => gr.ids.includes(me())), ...groups.slice(1).filter(gr => !gr.ids.includes(me()))].filter(Boolean).map((gr, i) => `<span class="${gr.ids.includes(me()) ? 'me' : ''} ${i === 0 ? 'lead' : ''}">${scored && gr.total === top && top > 0 ? icon('crown', 'crown') : ''}<span class="stack">${gr.ids.map(id => flag(id)).join('')}</span><b>${plain(gr.total)}</b></span>`).join('')}</div>`;
 }
 
 // Round-scored card: your result first (the "nailed it" moment), then everyone's round.
@@ -1312,6 +1392,7 @@ function resultsView(g) {
   </div>
   ${(g.expansions?.kraken || g.expansions?.whale) && !watch && me() === dealerFor(g, r) ? destroyCard(destroyed, false) : ''}
   ${sum !== n ? `<div class="warnbox">${icon('x')}<span>${tn(n, 'The tricks add up to {sum}, but {n} was won this round', 'The tricks add up to {sum}, but {n} were won this round', { sum })}${destroyed ? ` (${t('{r} played, {d} destroyed', { r, d: destroyed })})` : ''}. ${t('Check the "won" numbers above; tap a player\'s chip in Scores to fix it later.')}</span></div>` : ''}
+  ${!watch && /Back to playing/.test(lastUndo(g)?.label || '') ? `<button class="link centred" data-act="undo">${icon('undo', 'sm')}${t('Round not over? Back to playing')}</button>` : ''}
   ${watch ? '' : `<div class="dock"><p class="status-line ${ready ? 'ok' : ''}">${icon(ready ? 'check' : 'bell', 'sm')}<span>${status}</span></p>
   ${`<button class="btn ${ready ? 'primary' : ''}" data-act="score">${sum !== n ? t('Score anyway') : r === ROUNDS ? t('Score final round') : t('Score round {r}', { r })}</button>`}</div>`}`;
 }
@@ -1420,7 +1501,15 @@ function renderSheet() {
   $top.inert = true; $app.inert = true;
   // A redraw of an open sheet keeps what was typed or chosen, where it was scrolled, and the
   // control that had focus.
-  const was = opening ? null : {
+  const sheetKey = `${s.kind}:${s.r ?? ''}:${s.id ?? ''}:${s.m ?? ''}:${s.code ?? ''}`;
+  const html = `${title}\u0000${body}`;
+  // Nothing changed in this sheet: leave it alone (no flicker, no QR redraw, focus untouched).
+  if (!opening && $sheet.dataset.key === sheetKey && S.sheetHTML === html) return;
+  const same = !opening && $sheet.dataset.key === sheetKey;
+  $sheet.dataset.key = sheetKey; S.sheetHTML = html;
+  // Only a sheet being opened slides up; a redraw or a move to another sheet doesn't replay it.
+  $sheet.classList.toggle('opening', opening);
+  const was = !same ? null : {
     fk: $sheet.contains(document.activeElement) ? focusKey() : null,
     fields: [...$sheet.querySelectorAll('input, select, textarea')].filter(f => f.name).map(f => [f.name, f.value]),
     scroll: [...$sheet.querySelectorAll('.panel, .tbl-wrap')].map(e => [e.scrollTop, e.scrollLeft]),
@@ -1433,7 +1522,7 @@ function renderSheet() {
     if (was.fk) $sheet.querySelector(was.fk)?.focus({ preventScroll: true });
   }
   if (opening && s.kind === 'newcrew') $sheet.querySelector('input')?.focus();
-  else if (opening) $sheet.querySelector('h2')?.focus();
+  else if (!same) $sheet.querySelector('h2')?.focus({ preventScroll: true });
 }
 
 function scoresSheet() {
@@ -1560,6 +1649,7 @@ function saveToCrew(prev, g) {
   if (g.phase === 'done' && prev && prev.phase !== 'done') S.finishPending = S.code;
   if (!g.crew || !S.crew || S.crewWatching !== g.crew) return;
   if (g.phase === 'done' && (S.finishPending === S.code || S.crew.games?.[S.code])) {
+    const justFinished = S.finishPending === S.code;
     S.finishPending = null;
     const keys = Object.keys(g.history || {}).sort();
     const pick = (o, ks) => Object.fromEntries(ks.filter(k => o?.[k] != null).map(k => [k, o[k]]));
@@ -1574,7 +1664,7 @@ function saveToCrew(prev, g) {
     snap.season = S.crew.games?.[S.code]?.season ?? S.crew.season?.n ?? 1;
     const patch = { [`games/${S.code}`]: snap };
     // Remember each member's character for next time.
-    for (const p of Object.values(g.players)) if (p.member && CREW[p.avatar] && p.avatar !== 'skullking' && S.crew.members?.[p.member]) patch[`members/${p.member}/avatar`] = p.avatar;
+    if (justFinished) for (const p of Object.values(g.players)) if (p.member && CREW[p.avatar] && p.avatar !== 'skullking' && S.crew.members?.[p.member]) patch[`members/${p.member}/avatar`] = p.avatar;
     if (S.crew.current === S.code) patch.current = null;
     S.store.updateCrew(g.crew, patch).catch(err => console.warn('crew save', err));
   } else if (prev?.phase === 'done' && S.crew.games?.[S.code]) {
@@ -1829,14 +1919,17 @@ function rosterSheet() {
     </form>`}`;
 }
 
-function addPlayer(nm) {
-  const g = S.game, from = joinRound(g), after = document.getElementById('sits-after')?.value;
+function addPlayer(nm, after) {
+  const g = S.game, from = joinRound(g);
   const ps = sortedPlayers(g).filter(p => !gone(g, p));
   if (!nm) return;
   if (ps.some(p => p.name.toLowerCase() === nm.toLowerCase())) return toast(t('Names must be different'));
   const id = PIDS.find(x => !g.players[x]);
   if (!id || from > ROUNDS) return;
-  const at = (g.players[after]?.order ?? Math.max(...Object.values(g.players).map(p => p.order))) + 1;
+  // Seats are renumbered 0..n in table order with the new player slotted in (gaps left by
+  // removed players would otherwise push an order past the 8-seat limit).
+  const table = sortedPlayers(g), i = table.findIndex(p => p.id === after);
+  const at = i >= 0 ? i + 1 : table.length;
   let member = null;
   if (g.crew && S.crew) {
     const cp = {};
@@ -1844,7 +1937,7 @@ function addPlayer(nm) {
     if (Object.keys(cp).length) S.store.updateCrew(g.crew, cp).catch(() => {});
   }
   const patch = { [`players/${id}`]: { name: nm, order: at, noPhone: true, ...(from > 1 ? { from } : {}), ...(member ? { member } : {}) } };
-  for (const [pid, p] of Object.entries(g.players)) if (p.order >= at) patch[`players/${pid}/order`] = p.order + 1;
+  table.forEach((p, k) => { const o = k < at ? k : k + 1; if (p.order !== o) patch[`players/${p.id}/order`] = o; });
   update(patch);
   toast(from > 1 ? t('{name} joins from round {r}', { name: nm, r: from }) : t('{name} joined the crew', { name: nm }));
 }
@@ -2148,6 +2241,7 @@ const actions = {
     navigator.share({ title: 'Skull King', text, url: el.dataset.url || shareURL() }).catch(() => {});
   },
   start() {
+    if (offlineBlock()) return;
     if (playersIn(S.game, 1).length < 2) return toast(t('Need at least 2 players'));
     update({ phase: 'bidding', round: 1 });
   },
@@ -2164,7 +2258,7 @@ const actions = {
     toast(t('{name} sails as {crew}', { name: name(S.seat), crew: t(CREW[id].name) }));
   },
   'crew-done'() { S.picking = false; render(); },
-  'crew-skip'() { (S.skipPick ||= {})[S.code] = true; S.picking = false; render(); },
+  'crew-skip'() { try { sessionStorage.setItem(`sk.skip.${S.code}`, '1'); localStorage.setItem(`sk.skip.${S.code}`, '1'); } catch {} (S.skipPick ||= {})[S.code] = true; S.picking = false; render(); },
   'change-crew'() { S.sheet = null; S.picking = true; render(); window.scrollTo(0, 0); },
   // Changing takes your bid back, so a last bid from someone else can't reveal the old one.
   'change-bid'() {
@@ -2180,6 +2274,7 @@ const actions = {
   bid(el) {
     const g = S.game, r = g.round, who = me();
     if (g.phase !== 'bidding' || !who) return;
+    if (offlineBlock()) return;
     clearTimeout(S.bidTimer);
     // A bid still locking in for someone else (your own, before you switched to bid for a friend)
     // goes in now rather than being dropped.
@@ -2191,7 +2286,8 @@ const actions = {
     announce(t('Bid {n}: locking in', { n: +el.dataset.n }));
     S.bidTimer = setTimeout(() => {
       const p = S.pendingBid; S.pendingBid = null; S.changing = false;
-      if (p && S.game?.phase === 'bidding' && S.game.round === p.r) {
+      if (p && S.online === false) { toast(t('This phone is offline. Try again when it reconnects.')); render(); }
+      else if (p && S.game?.phase === 'bidding' && S.game.round === p.r) {
         // Bidding for someone from their row: one bid, then back to your own seat.
         const once = S.actingOnce && S.actingFor === p.who;
         if (once) { S.actingFor = null; S.actingOnce = false; }
@@ -2210,6 +2306,7 @@ const actions = {
     buzz(15);
   },
   async 'to-results'() {
+    if (offlineBlock()) return;
     const g = S.game, r = g.round, counted = tricksTapped(g, r);
     if (g.phase === 'playing' && counted < r) {
       const ok = await ask(t('Go to results early?'), t('{n} of {m} tricks counted. Anyone who won an uncounted trick gets no credit for it. You can still fix tricks on the results screen.', { n: counted, m: r }), t('Go to results'), { wait: t('Keep playing') });
@@ -2248,6 +2345,7 @@ const actions = {
     render();
   },
   async score(asked) {
+    if (offlineBlock()) return;
     const g = S.game, r = g.round, eff = effectiveResults(g, r), patch = {};
     if (S.game.phase !== 'results' || S.game.round !== r) return;
     if (asked !== true) {
@@ -2259,6 +2357,7 @@ const actions = {
         ? [t('{names} is still editing', { names }), tn(editors.length, 'Anything {names} changes after you score won’t count. You can undo scoring.', 'Anything {names} change after you score won’t count. You can undo scoring.', { names }), tn(editors.length, 'Wait for {names}', 'Wait for {names}', { names })]
         : sum !== n ? [t("Tricks don't add up"), `${tn(n, 'The tricks add up to {sum}, but {n} was won this round', 'The tricks add up to {sum}, but {n} were won this round', { sum })}. ${t('Whoever’s count is wrong gets the wrong score. You can undo scoring.')}`, t('Check the tricks')]
         : null;
+      if (q && editors.length && sum !== n) q[1] += ` ${tn(n, 'The tricks add up to {sum}, but {n} was won this round', 'The tricks add up to {sum}, but {n} were won this round', { sum })}.`;
       if (q) {
         const asking = ask(q[0], q[1], t('Score anyway'), { wait: q[2] });
         S.ask.score = r;
@@ -2283,6 +2382,7 @@ const actions = {
     toast(t('Round {r} scored', { r }), { label: t('Undo'), run: () => actions.undo() });
   },
   async undo() {
+    if (offlineBlock()) return;
     const u = lastUndo(S.game), g = S.game;
     if (!u) return;
     const m = u.label.match(/Undo scoring round (\d+)$/);
@@ -2291,7 +2391,7 @@ const actions = {
       if (!ok || lastUndo(S.game)?.key !== u.key) return;
     }
     S.sheet = null;
-    update({ phase: u.phase, round: u.round, ...(u.legacy ? { undo: null } : { [`history/${u.key}`]: null }) });
+    update({ phase: u.phase, round: u.round, ...(u.legacy ? { undo: null } : { [`history/${u.key}`]: null }), ...Object.fromEntries((u.stale || []).map(k => [`history/${k}`, null])) });
     toast(t('Undone'));
   },
   edit(el) { S.sheet = { kind: 'edit', r: +el.dataset.r, id: el.dataset.id }; renderSheet(); },
@@ -2331,14 +2431,22 @@ const actions = {
     const champIdx = ps.findIndex(p => p.id === champion);
     // Two phones tapping Rematch: whoever claims the old game's `next` first makes the new game;
     // the other follows it, so the table never splits across two games.
-    let code;
-    for (let i = 0; i < 8 && !code; i++) { const c = randomCode(4); if (!(await S.store.exists(c))) code = c; }
-    if (!code || !(await S.store.createIfMissing(oldCode, 'next', code))) return;   // onGame follows `next`
-    await createGame(ps.map(p => p.name), (firstIdx + 1) % ps.length, { scoring: g.scoring, exp: g.expansions, champion: champIdx >= 0 ? `p${champIdx}` : null, avatars,
-      code, noPhone: ps.map((p, i) => (p.noPhone ? i : -1)).filter(i => i >= 0),
-      ...(g.crew ? { crew: g.crew, members: ps.map(p => p.member || null) } : {}) });
-    // Carry this phone's seat into the new game (same player ids p0..pN).
-    if (prevSeat) saveSeat(code, prevSeat);
+    // The new game is made first, then the old game's `next` is claimed: `next` never points
+    // at a game that doesn't exist, and the phone that loses the claim follows the winner's
+    // game (its own stays unused).
+    if (S.rematching) return;
+    S.rematching = true;
+    try {
+      const code = await createGame(ps.map(p => p.name), (firstIdx + 1) % ps.length, { scoring: g.scoring, exp: g.expansions, champion: champIdx >= 0 ? `p${champIdx}` : null, avatars,
+        stay: true, noPhone: ps.map((p, i) => (p.noPhone ? i : -1)).filter(i => i >= 0),
+        ...(g.crew ? { crew: g.crew, members: ps.map(p => p.member || null) } : {}) });
+      if (!(await S.store.createIfMissing(oldCode, 'next', code))) return;   // onGame follows the winner's `next`
+      // Carry this phone's seat into the new game (same player ids p0..pN).
+      if (prevSeat) saveSeat(code, prevSeat);
+      if (g.crew) S.store.updateCrew(g.crew, { current: code }).catch(() => {});
+      location.hash = code;
+    } catch (err) { console.error(err); toast(t('Could not create game')); }
+    finally { S.rematching = false; }
   },
 };
 
@@ -2447,10 +2555,11 @@ async function submitForm(form) {
   if (form.dataset.form === 'add-player') {
     // Clear the box before the add: the redraw it triggers keeps whatever is still typed there.
     const nm = new FormData(form).get('name').trim().slice(0, 24);
+    const after = form.elements.after?.value;
     form.reset();
     // Typing is done: let the sheet show the new player (a focused box holds redraws).
     document.activeElement?.blur?.();
-    addPlayer(nm);
+    addPlayer(nm, after);
   }
   if (form.dataset.form === 'setup') {
     syncSetupInputs();
@@ -2485,7 +2594,12 @@ async function submitForm(form) {
     $app.innerHTML = `<div class="card"><h2>${t("Can't reach the server")}</h2><p class="muted">${t('Check your internet connection and reload.')}</p><button class="btn primary" onclick="location.reload()">${t('Reload')}</button></div>`;
     return;
   }
-  S.store.onConnection(on => { S.online = on; if (S.game) renderTop(); });
+  S.store.onConnection(on => {
+    const back = on && S.online === false;
+    S.online = on;
+    if (S.game) renderTop();
+    if (back && S.game) maybeReveal(S.game);   // a reveal this phone held back while offline
+  });
   if (isStandalone()) { try { localStorage.setItem('sk.installed', 'yes'); } catch {} }
   route();
   cleanupOldGames();
